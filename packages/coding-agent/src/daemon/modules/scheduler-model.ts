@@ -484,9 +484,19 @@ export function reconcileJobState(
 		// Any previously-running job could not survive daemon restart; clear running and assertion count.
 		running: false,
 		activeAssertions: 0,
+		...(job.approvalMode !== "review"
+			? {
+					awaitingApproval: false,
+					pendingApprovalTriggerAtMs: undefined,
+				}
+			: {}),
 		nextRunAtMs,
 		completedOnce,
 	};
+}
+
+function hasReachedCostCap(job: AutomationJobConfig, state: AutomationJobRuntimeState): boolean {
+	return job.maxCostUsd !== undefined && state.totalCostUsd >= job.maxCostUsd;
 }
 
 function resolveCliApprovalMode(
@@ -566,14 +576,26 @@ function applyDueTrigger(
 	const completedOnce = job.schedule.kind === "once" ? true : state.completedOnce;
 
 	// Single-flight lock & circuit finality: never dispatch while running or tripped.
-	if (state.running || state.circuitTripped) {
+	if (state.running) {
 		return {
 			state: {
 				...state,
 				nextRunAtMs: advancedNextRunAtMs,
 				completedOnce,
 			},
-			rejectedReason: state.running ? "already-running" : "circuit-tripped",
+			rejectedReason: "already-running",
+		};
+	}
+	if (state.circuitTripped || hasReachedCostCap(job, state)) {
+		return {
+			state: {
+				...state,
+				nextRunAtMs: advancedNextRunAtMs,
+				completedOnce,
+				circuitTripped: true,
+				tripReason: state.tripReason ?? "max-cost",
+			},
+			rejectedReason: "circuit-tripped",
 		};
 	}
 
@@ -693,11 +715,22 @@ export function stepJobState(
 		case "wake":
 			return applyDueTrigger(job, state, action.nowMs, true, policy);
 		case "approve": {
-			if (state.circuitTripped) {
-				return { state, rejectedReason: "circuit-tripped" };
-			}
 			if (state.running) {
 				return { state, rejectedReason: "already-running" };
+			}
+			if (state.circuitTripped || hasReachedCostCap(job, state)) {
+				return {
+					state: state.circuitTripped
+						? state
+						: {
+								...state,
+								circuitTripped: true,
+								tripReason: state.tripReason ?? "max-cost",
+								awaitingApproval: false,
+								pendingApprovalTriggerAtMs: undefined,
+							},
+					rejectedReason: "circuit-tripped",
+				};
 			}
 			if (!state.awaitingApproval) {
 				return { state, rejectedReason: "no-pending-approval" };
@@ -724,11 +757,20 @@ export function stepJobState(
 			);
 		}
 		case "triggerNow": {
-			if (state.circuitTripped) {
-				return { state, rejectedReason: "circuit-tripped" };
-			}
 			if (state.running) {
 				return { state, rejectedReason: "already-running" };
+			}
+			if (state.circuitTripped || hasReachedCostCap(job, state)) {
+				return {
+					state: state.circuitTripped
+						? state
+						: {
+								...state,
+								circuitTripped: true,
+								tripReason: state.tripReason ?? "max-cost",
+							},
+					rejectedReason: "circuit-tripped",
+				};
 			}
 			if (job.approvalMode === "review") {
 				return {

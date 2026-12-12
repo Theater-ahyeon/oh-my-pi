@@ -8,7 +8,6 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import {
-	$which,
 	errorMessage,
 	getAgentDir,
 	isCompiledBinary,
@@ -59,6 +58,7 @@ const KILL_ESCALATION_MS = 2_000;
 interface JobEntry {
 	config: AutomationJobConfig;
 	state: AutomationJobRuntimeState;
+	deletedWhileRunning?: boolean;
 }
 
 interface PersistedSchedulerState {
@@ -284,18 +284,20 @@ async function readAllPipe(
 	}
 }
 
-async function defaultSpawnRun(params: SchedulerSpawnParams, agentDir?: string): Promise<SchedulerSpawnResult> {
-	const { job, cliApprovalMode, remainingBudgetUsd, signal, context, onPid } = params;
-	const stat = await fs.stat(job.cwd);
-	if (!stat.isDirectory()) {
-		throw new Error(`Automation cwd is not a directory: ${job.cwd}`);
-	}
+export interface AutomationSpawnSpec {
+	readonly application: string;
+	readonly args: string[];
+	readonly env: Record<string, string>;
+}
 
-	let trustedWorkflowPath: string | undefined;
-	if (job.workflowPath) {
-		trustedWorkflowPath = await verifyTrustedWorkflowPath(job.cwd, job.workflowPath, agentDir);
-	}
-
+export function buildAutomationSpawnSpec(options: {
+	job: AutomationJobConfig;
+	cliApprovalMode: "write" | "yolo";
+	remainingBudgetUsd?: number;
+	trustedWorkflowPath?: string;
+	agentDir?: string;
+}): AutomationSpawnSpec {
+	const { job, cliApprovalMode, remainingBudgetUsd, trustedWorkflowPath, agentDir } = options;
 	const executable = resolveExecutablePath();
 	let application: string;
 	let args: string[];
@@ -318,22 +320,47 @@ async function defaultSpawnRun(params: SchedulerSpawnParams, agentDir?: string):
 			args = [...runtimeExecArgvForRespawn(process.execArgv), hostEntry, ...cliArgs];
 		}
 	} else if (trustedWorkflowPath) {
-		const ext = path.extname(trustedWorkflowPath).toLowerCase();
-		if (ext === ".py") {
-			application = $which("python3") ?? $which("python") ?? "python3";
-			args = [trustedWorkflowPath];
-		} else {
+		const workflowCliArgs = ["automations", "exec-workflow", trustedWorkflowPath];
+		if (isCompiledBinary()) {
 			application = executable;
-			args = [trustedWorkflowPath];
+			args = workflowCliArgs;
+		} else {
+			const hostEntry = workerHostEntry() ?? path.resolve(import.meta.dir, "..", "..", "cli.ts");
+			application = executable;
+			args = [...runtimeExecArgvForRespawn(process.execArgv), hostEntry, ...workflowCliArgs];
 		}
 	} else {
 		throw new Error(`Automation "${job.id}" has neither prompt nor workflowPath`);
 	}
 
 	const env = workerEnvFromParent();
-	if (agentDir) {
-		env.PI_CODING_AGENT_DIR = agentDir;
+	const resolvedAgentDir = agentDir ?? process.env.OMP_CODING_AGENT_DIR?.trim() ?? getAgentDir();
+	if (resolvedAgentDir) {
+		env.OMP_CODING_AGENT_DIR = resolvedAgentDir;
+		env.PI_CODING_AGENT_DIR = resolvedAgentDir;
 	}
+	return { application, args, env };
+}
+
+async function defaultSpawnRun(params: SchedulerSpawnParams, agentDir?: string): Promise<SchedulerSpawnResult> {
+	const { job, cliApprovalMode, remainingBudgetUsd, signal, context, onPid } = params;
+	const stat = await fs.stat(job.cwd);
+	if (!stat.isDirectory()) {
+		throw new Error(`Automation cwd is not a directory: ${job.cwd}`);
+	}
+
+	let trustedWorkflowPath: string | undefined;
+	if (job.workflowPath) {
+		trustedWorkflowPath = await verifyTrustedWorkflowPath(job.cwd, job.workflowPath, agentDir);
+	}
+
+	const { application, args, env } = buildAutomationSpawnSpec({
+		job,
+		cliApprovalMode,
+		remainingBudgetUsd,
+		trustedWorkflowPath,
+		agentDir,
+	});
 
 	const stdoutChunks: Uint8Array[] = [];
 	const stderrChunks: Uint8Array[] = [];
@@ -520,7 +547,7 @@ export class SchedulerController {
 
 	hasEnabledJobs(): boolean {
 		for (const entry of this.#jobs.values()) {
-			if (entry.config.enabled) return true;
+			if (!entry.deletedWhileRunning && entry.config.enabled) return true;
 		}
 		return this.#runningRuns.size > 0;
 	}
@@ -616,9 +643,13 @@ export class SchedulerController {
 			}
 		}
 
-		for (const id of this.#jobs.keys()) {
-			if (!loaded.has(id) && !this.#runningRuns.has(id)) {
-				this.#jobs.delete(id);
+		for (const [id, existing] of this.#jobs) {
+			if (!loaded.has(id)) {
+				if (this.#runningRuns.has(id)) {
+					existing.deletedWhileRunning = true;
+				} else {
+					this.#jobs.delete(id);
+				}
 			}
 		}
 
@@ -626,6 +657,7 @@ export class SchedulerController {
 			const existing = this.#jobs.get(id);
 			if (existing && this.#runningRuns.has(id)) {
 				existing.config = config;
+				existing.deletedWhileRunning = false;
 				continue;
 			}
 			const baseState = existing?.state ?? persisted[id];
@@ -754,6 +786,7 @@ export class SchedulerController {
 		const entry = this.#jobs.get(id);
 		if (
 			!entry ||
+			entry.deletedWhileRunning ||
 			!entry.config.enabled ||
 			entry.state.running ||
 			entry.state.circuitTripped ||
@@ -868,9 +901,15 @@ export class SchedulerController {
 						: {}),
 			};
 			this.#recordHistory(record);
+			const deletedWhileRunning = entry.deletedWhileRunning === true;
+			if (deletedWhileRunning) {
+				this.#jobs.delete(job.id);
+			}
 			await Promise.all([this.#persistState(), this.#persistHistory()]);
 			this.#notifyLiveness();
-			if (!this.#disposed) this.#armTimer(job.id);
+			if (!this.#disposed && !deletedWhileRunning && this.#jobs.has(job.id)) {
+				this.#armTimer(job.id);
+			}
 			return record;
 		})();
 

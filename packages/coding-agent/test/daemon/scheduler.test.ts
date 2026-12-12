@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { runAutomationsCommand } from "../../src/commands/automations";
 import { Settings } from "../../src/config/settings";
 import {
+	buildAutomationSpawnSpec,
 	createSchedulerModule,
 	extractCostUsdFromJsonOutput,
 	resolveAutomationsDir,
@@ -16,6 +17,7 @@ import {
 	createInitialJobState,
 	nextCronRunAtMs,
 	parseCronExpression,
+	reconcileJobState,
 	stepJobState,
 	validateAutomationJobConfig,
 } from "../../src/daemon/modules/scheduler-model";
@@ -624,4 +626,187 @@ describe("daemon scheduler IPC & keep-alive integration", () => {
 		const exited = await Promise.race([daemon.exited.then(() => true), Bun.sleep(10_000).then(() => false)]);
 		expect(exited).toBe(true);
 	}, 30_000);
+
+	it("blocks dispatch before execution when maxCostUsd is 0 or totalCostUsd already meets maxCostUsd", async () => {
+		const root = await makeTempDir();
+		const cwd = path.join(root, "repo");
+		const automationsDir = path.join(root, "automations");
+		await fs.mkdir(cwd, { recursive: true });
+		await fs.mkdir(automationsDir, { recursive: true });
+
+		const zeroBudgetJob = validateAutomationJobConfig(baseJob({ id: "zero-cost", cwd, maxCostUsd: 0 }));
+		const initialZero = createInitialJobState(zeroBudgetJob, 10_000);
+
+		const onWake = stepJobState(zeroBudgetJob, initialZero, { type: "wake", nowMs: 70_000 });
+		expect(onWake.dispatch).toBeUndefined();
+		expect(onWake.rejectedReason).toBe("circuit-tripped");
+		expect(onWake.state.circuitTripped).toBe(true);
+		expect(onWake.state.tripReason).toBe("max-cost");
+
+		const onTick = stepJobState(zeroBudgetJob, initialZero, { type: "tick", nowMs: 70_000 });
+		expect(onTick.dispatch).toBeUndefined();
+		expect(onTick.rejectedReason).toBe("circuit-tripped");
+		expect(onTick.state.circuitTripped).toBe(true);
+		expect(onTick.state.tripReason).toBe("max-cost");
+
+		const onTrigger = stepJobState(zeroBudgetJob, initialZero, { type: "triggerNow", nowMs: 10_000 });
+		expect(onTrigger.dispatch).toBeUndefined();
+		expect(onTrigger.rejectedReason).toBe("circuit-tripped");
+		expect(onTrigger.state.circuitTripped).toBe(true);
+		expect(onTrigger.state.tripReason).toBe("max-cost");
+
+		// Review job already at maxCostUsd must also block on approve before dispatch
+		const capJob = validateAutomationJobConfig(
+			baseJob({ id: "cap-review", cwd, approvalMode: "review", maxCostUsd: 1.5 }),
+		);
+		const cappedPendingState = {
+			...createInitialJobState(capJob, 10_000),
+			totalCostUsd: 1.5,
+			awaitingApproval: true,
+			pendingApprovalTriggerAtMs: 10_000,
+		};
+		const onApprove = stepJobState(capJob, cappedPendingState, { type: "approve", nowMs: 10_500 });
+		expect(onApprove.dispatch).toBeUndefined();
+		expect(onApprove.rejectedReason).toBe("circuit-tripped");
+		expect(onApprove.state.circuitTripped).toBe(true);
+		expect(onApprove.state.tripReason).toBe("max-cost");
+
+		await writeAutomation(automationsDir, zeroBudgetJob);
+		let spawnCalls = 0;
+		const controller = new SchedulerController({
+			automationsDir,
+			stateDir: path.join(root, "state"),
+			spawnRun: async () => {
+				spawnCalls += 1;
+				return { ok: true, costUsd: 0 };
+			},
+		});
+		controllers.push(controller);
+		await controller.init();
+
+		const res = await controller.triggerNow("zero-cost", true);
+		expect(res.dispatched).toBe(false);
+		expect(res.reason).toBe("circuit-tripped");
+		expect(res.job.state.circuitTripped).toBe(true);
+		expect(res.job.state.tripReason).toBe("max-cost");
+		expect(spawnCalls).toBe(0);
+	});
+
+	it("purges a job deleted while running without re-arming and clears awaitingApproval when review switches to auto", async () => {
+		const root = await makeTempDir();
+		const cwd = path.join(root, "repo");
+		const automationsDir = path.join(root, "automations");
+		await fs.mkdir(cwd, { recursive: true });
+		await fs.mkdir(automationsDir, { recursive: true });
+
+		// Pure state reconciliation check: review -> auto clears awaitingApproval
+		const reviewJob = validateAutomationJobConfig(baseJob({ id: "mode-flip", cwd, approvalMode: "review" }));
+		const autoJob = validateAutomationJobConfig(baseJob({ id: "mode-flip", cwd, approvalMode: "auto" }));
+		const pendingState = {
+			...createInitialJobState(reviewJob, 1_000),
+			awaitingApproval: true,
+			pendingApprovalTriggerAtMs: 1_000,
+		};
+		const reconciled = reconcileJobState(autoJob, pendingState, 2_000);
+		expect(reconciled.awaitingApproval).toBe(false);
+		expect(reconciled.pendingApprovalTriggerAtMs).toBeUndefined();
+
+		const jobFile = await writeAutomation(
+			automationsDir,
+			baseJob({ id: "ephemeral-running", cwd, schedule: { kind: "interval", everyMs: 25 } }),
+		);
+		await writeAutomation(automationsDir, reviewJob);
+
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		let ephemeralRuns = 0;
+		let modeFlipRuns = 0;
+		const controller = new SchedulerController({
+			automationsDir,
+			stateDir: path.join(root, "state"),
+			spawnRun: async params => {
+				if (params.job.id === "ephemeral-running") {
+					ephemeralRuns += 1;
+					started.resolve();
+					await release.promise;
+					return { ok: true, costUsd: 0 };
+				}
+				if (params.job.id === "mode-flip") {
+					modeFlipRuns += 1;
+				}
+				return { ok: true, costUsd: 0 };
+			},
+		});
+		controllers.push(controller);
+		await controller.init();
+
+		const reviewTrigger = await controller.triggerNow("mode-flip", true);
+		expect(reviewTrigger.job.state.awaitingApproval).toBe(true);
+
+		// Switch review -> auto and reload: awaitingApproval clears and triggerNow dispatches
+		await writeAutomation(automationsDir, autoJob);
+		const reloadedAuto = await controller.reload();
+		const flipped = reloadedAuto.jobs.find(j => j.config.id === "mode-flip");
+		expect(flipped?.state.awaitingApproval).toBe(false);
+		expect(flipped?.state.pendingApprovalTriggerAtMs).toBeUndefined();
+		const autoTrigger = await controller.triggerNow("mode-flip", true);
+		expect(autoTrigger.dispatched).toBe(true);
+		expect(modeFlipRuns).toBe(1);
+
+		// Start ephemeral job, delete its file while running, reload, then finish run
+		const inFlight = controller.triggerNow("ephemeral-running", true);
+		await started.promise;
+		await fs.rm(jobFile, { force: true });
+		await controller.reload();
+		release.resolve();
+		await inFlight;
+
+		// Deleted job must be purged and must never re-arm or run again
+		await Bun.sleep(80);
+		expect(ephemeralRuns).toBe(1);
+		expect(controller.list().jobs.some(j => j.config.id === "ephemeral-running")).toBe(false);
+	});
+
+	it("routes workflowPath via automations exec-workflow and propagates OMP_CODING_AGENT_DIR and PI_CODING_AGENT_DIR", async () => {
+		const root = await makeTempDir();
+		const cwd = path.join(root, "repo");
+		const agentDir = path.join(root, "agent");
+		await fs.mkdir(cwd, { recursive: true });
+		await fs.mkdir(agentDir, { recursive: true });
+
+		const workflowFile = path.join(cwd, "workflow.ts");
+		await Bun.write(workflowFile, "console.log('wf-hello');\n");
+		const wfJob = validateAutomationJobConfig({
+			id: "wf-spec-job",
+			name: "Workflow Spec",
+			enabled: true,
+			cwd,
+			schedule: { kind: "interval", everyMs: 60_000 },
+			workflowPath: "workflow.ts",
+			approvalMode: "auto",
+		});
+
+		const spec = buildAutomationSpawnSpec({
+			job: wfJob,
+			cliApprovalMode: "write",
+			trustedWorkflowPath: workflowFile,
+			agentDir,
+		});
+		const execIdx = spec.args.indexOf("exec-workflow");
+		expect(execIdx).toBeGreaterThan(0);
+		expect(spec.args[execIdx - 1]).toBe("automations");
+		expect(spec.args[execIdx + 1]).toBe(workflowFile);
+		expect(spec.env.OMP_CODING_AGENT_DIR).toBe(agentDir);
+		expect(spec.env.PI_CODING_AGENT_DIR).toBe(agentDir);
+
+		const stdout: string[] = [];
+		const stderr: string[] = [];
+		const code = await runAutomationsCommand(
+			{ action: "exec-workflow", id: workflowFile, flags: { json: false, wait: false, limit: 20 } },
+			{ stdout: text => stdout.push(text), stderr: text => stderr.push(text) },
+		);
+		expect(stderr).toEqual([]);
+		expect(code).toBe(0);
+		expect(stdout.join("\n")).toContain("wf-hello");
+	}, 20_000);
 });
