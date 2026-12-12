@@ -407,6 +407,21 @@ export class ExtensionUiController {
 			setSessionName: async name => {
 				await sessionManager.setSessionName(name, "user");
 			},
+			runEvalScript: (scriptPath, args, scriptOptions) =>
+				extensionRunner.runEvalScript(scriptPath, args, {
+					...scriptOptions,
+					confirmTrust:
+						scriptOptions?.confirmTrust ??
+						(async request =>
+							await uiContext.confirm(
+								request.reason === "hash-changed"
+									? "Trust modified eval script?"
+									: "Trust repository eval script?",
+								`Allow running ${request.relativePath} in ${request.repoRoot}?\nSHA-256: ${request.sha256.slice(0, 16)}...`,
+								{ signal: scriptOptions?.signal, approval: true },
+							)),
+				}),
+			spawnIsolatedTask: taskOptions => extensionRunner.spawnIsolatedTask(taskOptions),
 		};
 		const contextActions: ExtensionContextActions = {
 			getModel: () => session.model,

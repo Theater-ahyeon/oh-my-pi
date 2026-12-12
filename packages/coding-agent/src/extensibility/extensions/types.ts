@@ -101,7 +101,16 @@ export type {
 } from "../../ui/styles/composer/shapes";
 import type { ModelRegistry, ProviderConfigInput } from "../../config/model-registry";
 import type { PythonResult } from "../../eval/py/executor";
+import type { RunEvalScriptOptions, RunEvalScriptResult } from "../../eval/script-runner";
+import type { EvalScriptLanguage, EvalScriptTrustRequest } from "../../eval/trust-store";
 import type { BashResult } from "../../exec/bash-executor";
+import type { IrcSend, IrcWaitFilter } from "../../irc/bus";
+import type { IrcDeliveryReceipt, IrcMessage } from "../../irc/irc-types";
+import type {
+	SpawnIsolatedTaskJudgment,
+	SpawnIsolatedTaskOptions,
+	SpawnIsolatedTaskResult,
+} from "../../task/isolated-task";
 import type { LiveTranscript } from "../../live/controller";
 import type { ExecOptions, ExecResult } from "../../exec/exec";
 import type * as PiCodingAgent from "../../index";
@@ -174,6 +183,29 @@ export type { KeybindingsManager } from "../../config/keybindings/keybindings";
 export type { AppKeybinding, Keybinding } from "../../config/keybindings/app-keybindings";
 export type { ExecOptions, ExecResult } from "../../exec/exec";
 export type { AgentToolResult, AgentToolUpdateCallback };
+export type {
+	EvalScriptLanguage,
+	EvalScriptTrustRequest,
+	IrcDeliveryReceipt,
+	IrcMessage,
+	IrcSend,
+	IrcWaitFilter,
+	RunEvalScriptOptions,
+	RunEvalScriptResult,
+	SpawnIsolatedTaskJudgment,
+	SpawnIsolatedTaskOptions,
+	SpawnIsolatedTaskResult,
+};
+
+export interface ExtensionIrcClient {
+	send(msg: IrcSend): Promise<IrcDeliveryReceipt>;
+	subscribe(
+		agentId: string,
+		filter: IrcWaitFilter,
+		listener: (msg: IrcMessage) => void,
+		options?: { readonly drainPending?: boolean },
+	): () => void;
+}
 
 // ============================================================================
 // UI Context
@@ -2605,6 +2637,19 @@ export interface ExtensionAPI {
 
 	/** Shared event bus for extension communication. */
 	events: EventBus;
+
+	/** Execute a repository script deterministically via the eval runtime after trust verification. */
+	runEvalScript(
+		scriptPath: string,
+		args?: readonly string[],
+		options?: RunEvalScriptOptions,
+	): Promise<RunEvalScriptResult>;
+
+	/** Spawn an isolated subagent task with optional worktree, read-only enforcement, structured output, and judgment. */
+	spawnIsolatedTask(options: SpawnIsolatedTaskOptions): Promise<SpawnIsolatedTaskResult>;
+
+	/** Event-driven IRC bus client for extension coordinators (auto-unsubscribed on dispose/reload). */
+	readonly irc: ExtensionIrcClient;
 }
 
 // ============================================================================
@@ -2818,6 +2863,12 @@ export interface ExtensionActions {
 	setServiceTier?: SetServiceTierHandler;
 	getSessionName: () => string | undefined;
 	setSessionName: (name: string) => Promise<void>;
+	runEvalScript?: (
+		scriptPath: string,
+		args?: readonly string[],
+		options?: RunEvalScriptOptions,
+	) => Promise<RunEvalScriptResult>;
+	spawnIsolatedTask?: (options: SpawnIsolatedTaskOptions) => Promise<SpawnIsolatedTaskResult>;
 }
 
 /** Actions for ExtensionContext (ctx.* in event handlers). */
@@ -2893,6 +2944,8 @@ export interface Extension {
 	shortcuts: Map<KeyId, ExtensionShortcut>;
 	/** Set once the extension calls `registerProvider`; providers feed startup model resolution. */
 	registersProviders?: boolean;
+	/** Tracked `pi.irc.subscribe` cleanups drained on extension suspend, reload, or session dispose. */
+	ircUnsubscribers?: Set<() => void>;
 }
 
 /**

@@ -34,7 +34,9 @@ import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import { refreshShellConfigCache } from "@oh-my-pi/pi-utils/procmgr";
 import { MAIN_AGENT_RULE_NAME } from "../../capability/rule";
 import type { ModelRegistry } from "../../config/model-registry";
-import { type Settings, withActiveSettings } from "../../config/settings";
+import { Settings, withActiveSettings } from "../../config/settings";
+import { runEvalScript, type RunEvalScriptOptions, type RunEvalScriptResult } from "../../eval/script-runner";
+import type { EvalScriptTrustRequest } from "../../eval/trust-store";
 import type { LocalProtocolOptions } from "../../internal-urls/local-protocol";
 import type { MemoryRuntimeContext } from "../../memory-backend";
 import type { ComposerShape } from "../../ui/styles/composer/shapes";
@@ -42,6 +44,12 @@ import type { SendUserMessageOptions } from "../../session/agent-session";
 import { MAIN_AGENT_ID } from "../../registry/agent-registry";
 import type { SessionManager } from "../../session/session-manager";
 import type { ApprovalRecordSink } from "../../session/tool-approval-records";
+import {
+	spawnIsolatedTask,
+	type SpawnIsolatedTaskOptions,
+	type SpawnIsolatedTaskResult,
+} from "../../task/isolated-task";
+import type { ToolSession } from "../../tools";
 import { ApprovalBroker } from "../../tools/approval";
 import { addFileDeleteFallback, addFileWriteFallback } from "../../tools/file-write-fallback";
 import type { BranchHandler, NavigateTreeHandler, NewSessionHandler } from "../session-handler-types";
@@ -569,6 +577,7 @@ export async function emitSessionShutdownEvent(extensionRunner: ExtensionRunner 
 	} finally {
 		extensionRunner.disposeFileFallbacks();
 		extensionRunner.clearManagedTimers();
+		extensionRunner.disposeIrcSubscriptions();
 		await extensionRunner.closeExtensionAgents();
 	}
 }
@@ -962,6 +971,8 @@ export class ExtensionRunner {
 		private readonly agent: ExtensionAgentIdentity = TOP_LEVEL_AGENT,
 		/** Builds `ctx.annotations`; supplied by the host that wires the bundled `/annotate` command. */
 		createAnnotations?: ExtensionAnnotationsFactory,
+		/** Owning session's tool context; used for `runEvalScript` and `spawnIsolatedTask` host seams. */
+		private readonly toolSession?: ToolSession,
 	) {
 		this.#uiContext = noOpUIContext;
 		this.#getMemoryFn = getMemory;
@@ -1052,6 +1063,9 @@ export class ExtensionRunner {
 		this.runtime.setServiceTier = actions.setServiceTier ?? throwUnsupportedServiceTierAction;
 		this.runtime.getSessionName = actions.getSessionName;
 		this.runtime.setSessionName = actions.setSessionName;
+		this.runtime.runEvalScript =
+			actions.runEvalScript ?? ((scriptPath, args, options) => this.runEvalScript(scriptPath, args, options));
+		this.runtime.spawnIsolatedTask = actions.spawnIsolatedTask ?? (options => this.spawnIsolatedTask(options));
 		this.runtime.registerProvider = (name, config, sourceId) => {
 			this.modelRegistry.registerProvider(name, config, sourceId);
 		};
@@ -1431,6 +1445,7 @@ export class ExtensionRunner {
 			if (suspend === this.#suspendedExtensions.has(extension)) continue;
 			if (suspend) {
 				this.#suspendedExtensions.add(extension);
+				this.disposeIrcSubscriptions(extension);
 				suspended.push(extension);
 			} else {
 				this.#suspendedExtensions.delete(extension);
@@ -2326,6 +2341,75 @@ export class ExtensionRunner {
 	 */
 	disposeFileFallbacks(): void {
 		for (const dispose of this.#fileFallbackDisposers.splice(0)) dispose();
+	}
+
+	/** Unsubscribe all `pi.irc.subscribe` listeners registered by `extension` (or all loaded extensions). */
+	disposeIrcSubscriptions(extension?: Extension): void {
+		const targets = extension ? [extension] : this.getLoadedExtensions();
+		for (const ext of targets) {
+			const unsubscribers = ext.ircUnsubscribers;
+			if (!unsubscribers || unsubscribers.size === 0) continue;
+			for (const unsub of Array.from(unsubscribers)) {
+				try {
+					unsub();
+				} catch (error) {
+					logger.debug("Extension IRC unsubscribe failed during disposal", {
+						extensionPath: ext.path,
+						error: error instanceof Error ? error.message : String(error),
+					});
+				}
+			}
+			unsubscribers.clear();
+		}
+	}
+
+	#resolveToolSession(cwdOverride?: string): ToolSession {
+		const cwd = cwdOverride ?? this.cwd;
+		if (this.toolSession) {
+			return cwd === this.toolSession.cwd ? this.toolSession : { ...this.toolSession, cwd };
+		}
+		return {
+			cwd,
+			hasUI: this.hasUI(),
+			getSessionFile: () => this.sessionManager.getSessionFile() ?? null,
+			getSessionSpawns: () => "*",
+			settings: this.settings ?? Settings.isolated(),
+			modelRegistry: this.modelRegistry,
+			sessionManager: this.sessionManager,
+		};
+	}
+
+	/** Execute a repository eval script with trust verification and optional interactive confirmation. */
+	async runEvalScript(
+		scriptPath: string,
+		args: readonly string[] = [],
+		options?: RunEvalScriptOptions,
+	): Promise<RunEvalScriptResult> {
+		const cwd = options?.cwd ?? this.cwd;
+		const confirmTrust =
+			options?.confirmTrust ??
+			(this.hasUI()
+				? async (request: EvalScriptTrustRequest) => {
+						const title =
+							request.reason === "hash-changed"
+								? "Trust modified eval script?"
+								: "Trust repository eval script?";
+						const message =
+							`Allow running ${request.relativePath} in ${request.repoRoot}?\n` +
+							`SHA-256: ${request.sha256.slice(0, 16)}...`;
+						return await this.#uiContext.confirm(title, message, {
+							signal: options?.signal,
+							approval: true,
+						});
+					}
+				: undefined);
+		return runEvalScript(scriptPath, args, { ...options, cwd, confirmTrust }, this.#resolveToolSession(cwd));
+	}
+
+	/** Spawn an isolated subagent task with optional worktree, read-only enforcement, schema, and judgment. */
+	async spawnIsolatedTask(options: SpawnIsolatedTaskOptions): Promise<SpawnIsolatedTaskResult> {
+		const cwd = options.cwd ?? this.cwd;
+		return spawnIsolatedTask(options, this.#resolveToolSession(cwd));
 	}
 
 	/** Build the context for a command or shortcut, attributing widgets when it has an extension owner. */

@@ -139,6 +139,23 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 			setSessionName: async name => {
 				await session.sessionManager.setSessionName(name, "user");
 			},
+			runEvalScript: (scriptPath, args, scriptOptions) =>
+				runner.runEvalScript(scriptPath, args, {
+					...scriptOptions,
+					confirmTrust:
+						scriptOptions?.confirmTrust ??
+						(uiContext
+							? async request =>
+									await uiContext.confirm(
+										request.reason === "hash-changed"
+											? "Trust modified eval script?"
+											: "Trust repository eval script?",
+										`Allow running ${request.relativePath} in ${request.repoRoot}?\nSHA-256: ${request.sha256.slice(0, 16)}...`,
+										{ signal: scriptOptions?.signal, approval: true },
+									)
+							: undefined),
+				}),
+			spawnIsolatedTask: taskOptions => runner.spawnIsolatedTask(taskOptions),
 		},
 		// ExtensionContextActions
 		{

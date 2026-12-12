@@ -320,6 +320,7 @@ function serveLifecycle(bridge: MainSessionBridge): RpcServe<AgentLifecycleManag
 }
 
 function serveBus(bridge: MainSessionBridge): RpcServe<IrcBus, IrcBusProtocol> {
+	const subscriptions = new Map<string, () => void>();
 	return {
 		send: (bus, msg) => bus.send(msg),
 		sentSince: (bus, from, to, sinceTs) => bus.sentSince(from, to, sinceTs),
@@ -334,6 +335,34 @@ function serveBus(bridge: MainSessionBridge): RpcServe<IrcBus, IrcBusProtocol> {
 				signal ? AbortSignal.any([signal, bridge.exited.signal]) : bridge.exited.signal,
 				options,
 			),
+		subscribe: (bus, agentId, filter, deliver, options) => {
+			const subscriptionId = crypto.randomUUID();
+			const stop = bridge.track(
+				bus.subscribe(
+					agentId,
+					filter,
+					msg => {
+						Promise.resolve(deliver(msg)).catch(() => {
+							subscriptions.delete(subscriptionId);
+							stop();
+						});
+					},
+					options,
+				),
+			);
+			subscriptions.set(subscriptionId, () => {
+				subscriptions.delete(subscriptionId);
+				stop();
+			});
+			return subscriptionId;
+		},
+		unsubscribe: (_bus, subscriptionId) => {
+			const stop = subscriptions.get(subscriptionId);
+			if (stop) {
+				subscriptions.delete(subscriptionId);
+				stop();
+			}
+		},
 		take: (bus, agentId, from) => bus.take(agentId, from),
 		park: (bus, msg) => bus.park(msg),
 		unreadCount: (bus, agentId) => bus.unreadCount(agentId),

@@ -78,6 +78,7 @@ import type {
 } from "./task-details";
 import type { WorkPoolYieldItem } from "./workpool-yield";
 import { parseIsolationBackend } from "./worktree";
+import { READ_ONLY_TOOL_NAMES } from "./read-only-policy";
 
 import {
 	cfgIsolationBackend,
@@ -193,6 +194,10 @@ export interface StructuredSubagentRequest {
 	customTools?: CustomTool[];
 	/** Workpool items accepted by the child yield tool during this turn. */
 	workPoolYieldItems?: WorkPoolYieldItem[];
+	/** Explicit tool allowlist override for this child invocation. */
+	tools?: readonly string[];
+	/** Enforce read-only tool policy (filters effective tools to READ_ONLY_TOOL_NAMES). */
+	readOnly?: boolean;
 	signal?: AbortSignal;
 	onProgress?: (progress: AgentProgress) => void;
 	/** See {@link ExecutorOptions.onToolResult}. */
@@ -228,6 +233,7 @@ export interface EffectiveSubagentPolicy {
 	perCallModelGrants?: PerCallModelGrants;
 	schema: StructuredSubagentSchemaResolution;
 	planMode: boolean;
+	readOnly?: boolean;
 	isIsolated: boolean;
 	mergeMode: "patch" | "branch";
 	applyChanges: boolean;
@@ -331,6 +337,28 @@ function createPlanModeAgent(agent: AgentDefinition): AgentDefinition {
 		tools,
 		spawns: undefined,
 		prewalk: undefined,
+	};
+}
+
+export function resolveReadOnlyTools(tools: readonly string[] | undefined): string[] {
+	const source = tools ?? [...READ_ONLY_TOOL_NAMES];
+	return source.filter(tool => READ_ONLY_TOOL_NAMES.has(tool));
+}
+
+function applyAgentToolPolicy(
+	agent: AgentDefinition,
+	tools: readonly string[] | undefined,
+	readOnly: boolean,
+): AgentDefinition {
+	if (tools === undefined && !readOnly) {
+		return agent;
+	}
+	const requested = tools !== undefined ? [...tools] : agent.tools;
+	const effectiveTools = readOnly ? resolveReadOnlyTools(requested) : requested;
+	return {
+		...agent,
+		tools: effectiveTools,
+		...(readOnly ? { spawns: undefined, prewalk: undefined } : {}),
 	};
 }
 
@@ -528,7 +556,9 @@ export async function resolveEffectiveSubagentPolicy(
 			`Agent "${agentName}" is disabled in settings. Enable it via /agents, or use a different agent type.${enabled.length > 0 ? ` Available: ${enabled.join(", ")}` : ""}`,
 		);
 	}
-	const effectiveAgent = planMode ? createPlanModeAgent(agent) : agent;
+	const readOnly = request.readOnly === true;
+	const baseAgent = planMode ? createPlanModeAgent(agent) : agent;
+	const effectiveAgent = applyAgentToolPolicy(baseAgent, request.tools, readOnly);
 	// An agent declaring `structured: true` keeps its result contract when the caller opts out (`task.structured` off).
 	const schema = resolveSchema(
 		request,
@@ -626,6 +656,7 @@ export async function resolveEffectiveSubagentPolicy(
 		structured,
 		schema,
 		planMode,
+		readOnly,
 		isIsolated,
 		mergeMode: request.isolation?.merge ?? cfgTaskIsolationMerge.get(request.session.settings),
 		applyChanges:
@@ -753,7 +784,7 @@ function buildExecutorOptions(
 	const { session } = request;
 	const { skills, autoloadSkills } = resolveAutoloadSkills(session, policy.agent);
 	const localProtocolOptions = sessionLocalProtocolOptions(session);
-	const restrictToolNames = policy.planMode || session.restrictToolNames === true;
+	const restrictToolNames = policy.planMode || policy.readOnly === true || session.restrictToolNames === true;
 	const enableMCP = !restrictToolNames && (session.enableMCP ?? true);
 	return {
 		cwd: session.cwd,

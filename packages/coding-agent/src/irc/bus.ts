@@ -23,6 +23,15 @@ interface IrcWaiter {
 	cancel: () => void;
 }
 
+interface IrcSubscriber {
+	readonly agentId: string;
+	readonly filter: IrcWaitFilter;
+	readonly listener: (msg: IrcMessage) => void;
+	active: boolean;
+	readonly pendingQueue: IrcMessage[];
+	draining: boolean;
+}
+
 /** Which messages a bus {@link IrcBusApi.wait} consumes. */
 export interface IrcWaitFilter {
 	/** Only messages from this agent. */
@@ -101,6 +110,16 @@ export interface IrcBusApi {
 		signal?: AbortSignal,
 		options?: { drainPending?: boolean },
 	): Promise<IrcMessage | null>;
+	/**
+	 * Subscribe to incoming messages for `agentId` matching `filter`. Matching messages are consumed by
+	 * active subscribers without entering `#mailboxes` or waking an LLM session turn.
+	 */
+	subscribe(
+		agentId: string,
+		filter: IrcWaitFilter,
+		listener: (msg: IrcMessage) => void,
+		options?: { readonly drainPending?: boolean },
+	): () => void;
 	/** Consume the oldest pending message for `agentId` (optionally from `from`). */
 	take(agentId: string, from?: string): IrcMessage | undefined;
 	/** Hold a direct message for a spawned agent that has not started yet; its run takes it on start. */
@@ -167,6 +186,7 @@ export class IrcBus implements IrcBusApi {
 	readonly #lifecycle: () => AgentLifecycleApi;
 	readonly #mailboxes = new Map<string, IrcMessage[]>();
 	readonly #waiters = new Map<string, IrcWaiter[]>();
+	readonly #subscribers = new Map<string, IrcSubscriber[]>();
 	/** The latest successful non-progress send per `from` → `to`; see {@link sentSince}. */
 	readonly #lastSent = new Map<string, Map<string, SendMark>>();
 	/** The latest non-broadcast, non-progress reply per `from` → `to`, including wake relays. */
@@ -324,19 +344,52 @@ export class IrcBus implements IrcBusApi {
 			// recipient's own bus decides how it lands.
 			return mesh.send(peer, message.from, message.body, message.progress);
 		}
-		if (!ref) {
-			return {
-				to: message.to,
-				outcome: "failed",
-				error: `Unknown agent "${message.to}" — check the subagent roster or read history:// for known peers.`,
-			};
-		}
 		// Advisor refs are observability-only transcripts, never messageable peers.
-		if (ref.kind === "advisor") {
+		if (ref?.kind === "advisor") {
 			return {
 				to: message.to,
 				outcome: "failed",
 				error: `Agent "${message.to}" is a read-only advisor transcript and cannot be messaged.`,
+			};
+		}
+
+		// Active event-driven subscribers consume matching messages directly without
+		// buffering into `#mailboxes` or waking an LLM turn.
+		const matchingSubscribers = (this.#subscribers.get(message.to) ?? []).filter(
+			subscriber => subscriber.active && ircWaitAccepts(subscriber.filter, message),
+		);
+		if (matchingSubscribers.length > 0) {
+			for (const subscriber of matchingSubscribers) {
+				if (!subscriber.active) continue;
+				if (subscriber.draining || subscriber.pendingQueue.length > 0) {
+					subscriber.pendingQueue.push(message);
+				} else {
+					this.#invokeSubscriber(subscriber, message);
+				}
+			}
+			this.#relayToMainUi(message);
+			return { to: message.to, outcome: "injected" };
+		}
+
+		if (!ref) {
+			if (this.#subscribers.has(message.to) || this.#waiters.has(message.to)) {
+				const waiter = this.#takeMatchingWaiter(message);
+				if (waiter) {
+					waiter.resolve(message);
+					this.#relayToMainUi(message);
+					return { to: message.to, outcome: "injected" };
+				}
+				this.#enqueue(message);
+				return {
+					to: message.to,
+					outcome: "failed",
+					error: `No matching subscriber or live session for "${message.to}".`,
+				};
+			}
+			return {
+				to: message.to,
+				outcome: "failed",
+				error: `Unknown agent "${message.to}" — check the subagent roster or read history:// for known peers.`,
 			};
 		}
 
@@ -496,6 +549,55 @@ export class IrcBus implements IrcBusApi {
 	}
 
 	/**
+	 * Subscribe to incoming messages for `agentId` matching `filter`.
+	 * When `drainPending !== false`, buffered mailbox matches are extracted
+	 * synchronously and flushed in FIFO order on a microtask before any
+	 * subsequent live deliveries for this subscriber.
+	 */
+	subscribe(
+		agentId: string,
+		filter: IrcWaitFilter,
+		listener: (msg: IrcMessage) => void,
+		options?: { readonly drainPending?: boolean },
+	): () => void {
+		const subscriber: IrcSubscriber = {
+			agentId,
+			filter,
+			listener,
+			active: true,
+			pendingQueue: [],
+			draining: false,
+		};
+		let list = this.#subscribers.get(agentId);
+		if (!list) {
+			list = [];
+			this.#subscribers.set(agentId, list);
+		}
+		list.push(subscriber);
+
+		if (options?.drainPending !== false) {
+			const drained = this.#drainMailbox(agentId, msg => ircWaitAccepts(filter, msg));
+			if (drained.length > 0) {
+				subscriber.pendingQueue.push(...drained);
+				subscriber.draining = true;
+				queueMicrotask(() => this.#flushSubscriber(subscriber));
+			}
+		}
+
+		return () => {
+			if (!subscriber.active) return;
+			subscriber.active = false;
+			subscriber.draining = false;
+			subscriber.pendingQueue.length = 0;
+			const subscribers = this.#subscribers.get(agentId);
+			if (!subscribers) return;
+			const index = subscribers.indexOf(subscriber);
+			if (index !== -1) subscribers.splice(index, 1);
+			if (subscribers.length === 0) this.#subscribers.delete(agentId);
+		};
+	}
+
+	/**
 	 * Consume the OLDEST pending message for `agentId` (optionally restricted
 	 * to `from`), leaving the rest of the mailbox intact. This is the exact
 	 * atomic step `wait` performs on entry, exposed for callers that must not
@@ -554,6 +656,49 @@ export class IrcBus implements IrcBusApi {
 		const [message] = mailbox.splice(index, 1);
 		if (mailbox.length === 0) this.#mailboxes.delete(agentId);
 		return message;
+	}
+
+	#drainMailbox(agentId: string, accepts: (msg: IrcMessage) => boolean): IrcMessage[] {
+		const mailbox = this.#mailboxes.get(agentId);
+		if (!mailbox || mailbox.length === 0) return [];
+		const drained: IrcMessage[] = [];
+		const remaining: IrcMessage[] = [];
+		for (const msg of mailbox) {
+			if (accepts(msg)) {
+				drained.push(msg);
+			} else {
+				remaining.push(msg);
+			}
+		}
+		if (remaining.length === 0) {
+			this.#mailboxes.delete(agentId);
+		} else if (drained.length > 0) {
+			this.#mailboxes.set(agentId, remaining);
+		}
+		return drained;
+	}
+
+	#flushSubscriber(subscriber: IrcSubscriber): void {
+		while (subscriber.active && subscriber.pendingQueue.length > 0) {
+			const next = subscriber.pendingQueue.shift();
+			if (next) this.#invokeSubscriber(subscriber, next);
+		}
+		subscriber.draining = false;
+		if (!subscriber.active) {
+			subscriber.pendingQueue.length = 0;
+		}
+	}
+
+	#invokeSubscriber(subscriber: IrcSubscriber, message: IrcMessage): void {
+		if (!subscriber.active) return;
+		try {
+			subscriber.listener(message);
+		} catch (error) {
+			logger.debug("IrcBus: subscriber listener threw", {
+				agentId: subscriber.agentId,
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
 	}
 
 	/**

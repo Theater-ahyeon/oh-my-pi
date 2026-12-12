@@ -13,7 +13,8 @@ import { logger } from "@oh-my-pi/pi-utils";
 import type { AgentAwaitsApi } from "../../registry/agent-awaits";
 import type { AgentLifecycleApi, PersistedSubagentReviverFactory } from "../../registry/agent-lifecycle";
 import type { AgentRegistryApi, RegistryEvent, RegistryListener } from "../../registry/agent-registry";
-import type { IrcBusApi } from "../../irc/bus";
+import type { IrcBusApi, IrcWaitFilter } from "../../irc/bus";
+import type { IrcMessage } from "../../irc/irc-types";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
 import { type RemoteObject, remoteClass } from "../rpc";
 import type { AgentLifecycleProtocol, AgentRegistryProtocol, IrcBusProtocol } from "./agents-protocol";
@@ -172,4 +173,43 @@ export class RemoteIrcBus
 		hasReceiver: "callSync",
 		handToReceiver: "call",
 	})
-	implements IrcBusApi {}
+	implements IrcBusApi
+{
+	readonly #remote: RemoteObject<IrcBusProtocol>;
+
+	constructor(remote: RemoteObject<IrcBusProtocol>) {
+		super(remote);
+		this.#remote = remote;
+	}
+
+	subscribe(
+		agentId: string,
+		filter: IrcWaitFilter,
+		listener: (msg: IrcMessage) => void,
+		options?: { readonly drainPending?: boolean },
+	): () => void {
+		let active = true;
+		const subscriptionId = this.#remote.callSync(
+			"subscribe",
+			agentId,
+			filter,
+			(msg: IrcMessage) => {
+				if (!active) return;
+				try {
+					listener(msg);
+				} catch (error) {
+					logger.debug("RemoteIrcBus subscriber threw", {
+						agentId,
+						error: error instanceof Error ? error.message : String(error),
+					});
+				}
+			},
+			options,
+		);
+		return () => {
+			if (!active) return;
+			active = false;
+			this.#remote.notify("unsubscribe", subscriptionId);
+		};
+	}
+}

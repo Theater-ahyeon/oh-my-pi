@@ -91,6 +91,16 @@ export type IrcBusProtocol = {
 		],
 		IrcMessage | null
 	>;
+	subscribe: RpcMethod<
+		[
+			agentId: string,
+			filter: IrcWaitFilter,
+			deliver: (msg: IrcMessage) => void,
+			options?: { readonly drainPending?: boolean },
+		],
+		string
+	>;
+	unsubscribe: RpcMethod<[subscriptionId: string], void>;
 	take: RpcMethod<[agentId: string, from?: string], IrcMessage | undefined>;
 	park: RpcMethod<[msg: Omit<IrcMessage, "id" | "ts">], IrcMessage>;
 	unreadCount: RpcMethod<[agentId: string], number>;

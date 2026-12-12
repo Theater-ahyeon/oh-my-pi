@@ -3505,6 +3505,7 @@ export class AcpAgent implements Agent {
 			return;
 		}
 
+		const canPromptTrust = this.#clientCapabilities?.elicitation?.form != null;
 		extensionRunner.initialize(
 			{
 				sendMessage: (message, options) => {
@@ -3543,6 +3544,23 @@ export class AcpAgent implements Agent {
 				setSessionName: async name => {
 					await record.session.sessionManager.setSessionName(name, "user");
 				},
+				runEvalScript: (scriptPath, args, scriptOptions) =>
+					extensionRunner.runEvalScript(scriptPath, args, {
+						...scriptOptions,
+						confirmTrust:
+							scriptOptions?.confirmTrust ??
+							(canPromptTrust
+								? async request =>
+										await uiContext.confirm(
+											request.reason === "hash-changed"
+												? "Trust modified eval script?"
+												: "Trust repository eval script?",
+											`Allow running ${request.relativePath} in ${request.repoRoot}?\nSHA-256: ${request.sha256.slice(0, 16)}...`,
+											{ signal: scriptOptions?.signal, approval: true },
+										)
+								: undefined),
+					}),
+				spawnIsolatedTask: taskOptions => extensionRunner.spawnIsolatedTask(taskOptions),
 			},
 			{
 				getModel: () => record.session.model,

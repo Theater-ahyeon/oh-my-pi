@@ -25,6 +25,10 @@ import { loadCapability } from "../../discovery";
 import { getExtensionNameFromPath } from "../../discovery/helpers";
 import type { ExecOptions } from "../../exec/exec";
 import { execCommand } from "../../exec/exec";
+import { IrcBus, type IrcSend, type IrcWaitFilter } from "../../irc/bus";
+import type { IrcMessage } from "../../irc/irc-types";
+import type { RunEvalScriptOptions, RunEvalScriptResult } from "../../eval/script-runner";
+import type { SpawnIsolatedTaskOptions, SpawnIsolatedTaskResult } from "../../task/isolated-task";
 import { getCodingAgentApi } from "../host-api";
 import type { SendUserMessageOptions } from "../../session/agent-session";
 import type { CustomMessagePayload } from "../../session/messages";
@@ -49,6 +53,7 @@ import type {
 	ExtensionAPI,
 	ExtensionContext,
 	ExtensionFactory,
+	ExtensionIrcClient,
 	ExtensionRuntime as IExtensionRuntime,
 	LoadExtensionsResult,
 	MessageRenderer,
@@ -201,6 +206,14 @@ export class ExtensionRuntime implements IExtensionRuntime {
 	setSessionName(): Promise<void> {
 		throw new ExtensionRuntimeNotInitializedError();
 	}
+
+	runEvalScript(): Promise<RunEvalScriptResult> {
+		throw new ExtensionRuntimeNotInitializedError();
+	}
+
+	spawnIsolatedTask(): Promise<SpawnIsolatedTaskResult> {
+		throw new ExtensionRuntimeNotInitializedError();
+	}
 }
 
 /**
@@ -219,6 +232,7 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 		config: ProviderConfig;
 		sourceId: string;
 	}> = [];
+	readonly irc: ExtensionIrcClient;
 
 	get pi() {
 		return getCodingAgentApi();
@@ -240,6 +254,23 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 			if (typeof descriptor?.value !== "function") continue;
 			Object.defineProperty(this, name, { value: descriptor.value.bind(this), writable: true, configurable: true });
 		}
+		this.irc = {
+			send: (msg: IrcSend) => IrcBus.global().send(msg),
+			subscribe: (
+				agentId: string,
+				filter: IrcWaitFilter,
+				listener: (msg: IrcMessage) => void,
+				options?: { readonly drainPending?: boolean },
+			) => {
+				const unsub = IrcBus.global().subscribe(agentId, filter, listener, options);
+				const trackedUnsub = (): void => {
+					this.extension.ircUnsubscribers?.delete(trackedUnsub);
+					unsub();
+				};
+				(this.extension.ircUnsubscribers ??= new Set()).add(trackedUnsub);
+				return trackedUnsub;
+			},
+		};
 	}
 
 	on<F extends HandlerFn>(event: string, handler: F): void {
@@ -481,6 +512,24 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 	unregisterProvider(name: string): void {
 		this.runtime.unregisterProvider(name, this.extension.path);
 	}
+
+	runEvalScript(
+		scriptPath: string,
+		args?: readonly string[],
+		options?: RunEvalScriptOptions,
+	): Promise<RunEvalScriptResult> {
+		if (this.runtime.runEvalScript) {
+			return this.runtime.runEvalScript(scriptPath, args, options);
+		}
+		throw new ExtensionRuntimeNotInitializedError();
+	}
+
+	spawnIsolatedTask(options: SpawnIsolatedTaskOptions): Promise<SpawnIsolatedTaskResult> {
+		if (this.runtime.spawnIsolatedTask) {
+			return this.runtime.spawnIsolatedTask(options);
+		}
+		throw new ExtensionRuntimeNotInitializedError();
+	}
 }
 
 /**
@@ -504,7 +553,24 @@ function createExtension(extensionPath: string, resolvedPath: string): Extension
 		commands: new Map(),
 		flags: new Map(),
 		shortcuts: new Map(),
+		ircUnsubscribers: new Set(),
 	};
+}
+
+function drainExtensionIrcUnsubscribers(extension: Extension): void {
+	const unsubscribers = extension.ircUnsubscribers;
+	if (!unsubscribers || unsubscribers.size === 0) return;
+	for (const unsub of Array.from(unsubscribers)) {
+		try {
+			unsub();
+		} catch (error) {
+			logger.debug("Failed to unsubscribe extension IRC listener", {
+				extensionPath: extension.path,
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
+	}
+	unsubscribers.clear();
 }
 
 /**
@@ -516,6 +582,7 @@ async function runExtensionFactory(
 	factory: ExtensionFactory,
 	api: ExtensionAPI,
 	runtime: IExtensionRuntime,
+	extension?: Extension,
 ): Promise<void> {
 	const providerRegistrationCheckpoint = [...runtime.pendingProviderRegistrations];
 
@@ -527,6 +594,7 @@ async function runExtensionFactory(
 			runtime.pendingProviderRegistrations.length,
 			...providerRegistrationCheckpoint,
 		);
+		if (extension) drainExtensionIrcUnsubscribers(extension);
 		throw error;
 	}
 }
@@ -568,7 +636,7 @@ async function bindExtension(
 	try {
 		const extension = createExtension(extensionPath, imported.resolvedPath);
 		const api = new ConcreteExtensionAPI(extension, runtime, cwd, eventBus);
-		await withHostGuard(() => runExtensionFactory(factory, api, runtime));
+		await withHostGuard(() => runExtensionFactory(factory, api, runtime, extension));
 
 		return { extension, error: null };
 	} catch (err) {
@@ -589,7 +657,7 @@ export async function loadExtensionFromFactory(
 ): Promise<Extension> {
 	const extension = createExtension(name, name);
 	const api = new ConcreteExtensionAPI(extension, runtime, cwd, eventBus);
-	await runExtensionFactory(factory, api, runtime);
+	await runExtensionFactory(factory, api, runtime, extension);
 	return extension;
 }
 
