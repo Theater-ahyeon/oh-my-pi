@@ -158,9 +158,9 @@ export async function runEvalScript(
 		}
 	}
 
-	const jsCode = await buildJsScriptCell(rawSource, language, args);
 	const ephemeralSessionId = `eval-script:${crypto.randomUUID()}`;
 	try {
+		const jsCode = await buildJsScriptCell(rawSource, language, args);
 		const cell = await executeJs(jsCode, {
 			cwd,
 			filename: target.absolutePath,
@@ -171,6 +171,15 @@ export async function runEvalScript(
 			session,
 		});
 		return adaptCellResult(cell, Date.now() - startedAt, target.sha256);
+	} catch (error) {
+		return {
+			ok: false,
+			output: error instanceof Error ? error.message : String(error),
+			exitCode: 1,
+			cancelled: options?.signal?.aborted === true,
+			durationMs: Date.now() - startedAt,
+			sha256: target.sha256,
+		};
 	} finally {
 		await resetVmContext(ephemeralSessionId).catch(() => undefined);
 	}

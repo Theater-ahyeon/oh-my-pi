@@ -230,6 +230,35 @@ describe("spawnIsolatedTask and readOnly subagent policy", () => {
 		}
 	}, 60_000);
 
+	it("omits worktreePath and cleans up when keepWorktree is true and subagent throws", async () => {
+		vi.spyOn(natives, "isoResolve").mockResolvedValue({
+			kind: natives.IsoBackendKind.Rcopy,
+			candidates: [natives.IsoBackendKind.Rcopy],
+			fellBack: false,
+			reason: undefined,
+		});
+		setWorktreesDir(tempDir.join("worktrees"));
+
+		const repo = tempDir.join("repo-fail");
+		await initCommittedGitRepo(repo);
+		const session = makeToolSession(repo);
+
+		let observedWorktreeDir = "";
+		vi.spyOn(structuredSubagent, "runStructuredSubagent").mockImplementation(
+			async (request: StructuredSubagentRequest) => {
+				observedWorktreeDir = request.session.cwd;
+				throw new Error("subagent crashed");
+			},
+		);
+
+		const failed = await spawnIsolatedTask({ prompt: "boom", worktree: true, keepWorktree: true }, session);
+		expect(failed.ok).toBe(false);
+		expect(failed.error).toBe("subagent crashed");
+		expect(failed.worktreePath).toBeUndefined();
+		expect(observedWorktreeDir.length).toBeGreaterThan(0);
+		await expect(fs.stat(observedWorktreeDir)).rejects.toThrow();
+	}, 60_000);
+
 	it("evaluates judgePrompt via judgment-bridge and enforces strict schema status", async () => {
 		const repo = tempDir.join("judge-repo");
 		await fs.mkdir(repo, { recursive: true });

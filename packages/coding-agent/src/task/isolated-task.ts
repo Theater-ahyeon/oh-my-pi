@@ -101,9 +101,6 @@ export async function spawnIsolatedTask(
 			const isolationId = `iso-${Snowflake.next()}`;
 			handle = await worktree.ensureIsolation(baseCwd, isolationId);
 			baseline = await worktree.captureIsolationBaseline(handle.mergedDir, repoRoot);
-			if (options.keepWorktree === true) {
-				worktreePath = handle.mergedDir;
-			}
 		}
 
 		const executionCwd = handle ? handle.mergedDir : baseCwd;
@@ -139,6 +136,9 @@ export async function spawnIsolatedTask(
 
 		const subagentResult = await structuredSubagent.runStructuredSubagent(request);
 		subagentSettled = true;
+		if (handle && options.keepWorktree === true) {
+			worktreePath = handle.mergedDir;
+		}
 
 		if (handle && baseline) {
 			const delta = await worktree.captureDeltaPatch(handle.mergedDir, baseline);
@@ -235,7 +235,6 @@ export async function spawnIsolatedTask(
 		};
 	} finally {
 		if (handle && (options.keepWorktree !== true || !subagentSettled)) {
-			if (!subagentSettled) worktreePath = undefined;
 			await worktree.cleanupIsolation(handle).catch(() => undefined);
 		}
 	}
