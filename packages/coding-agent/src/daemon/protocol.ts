@@ -10,8 +10,57 @@
  * Implementations: `server.ts` (daemon), `client.ts` ({@link DaemonClient}).
  */
 import type { DaemonRestartPolicy, ProcSpec, UnitPolicy, UnitScope, UnitSnapshot } from "./daemon-types";
+import type { AutomationJobConfig, AutomationJobRuntimeState, AutomationRunRecord } from "./modules/scheduler-model";
 
-export type { DaemonRestartPolicy, ProcSpec, UnitPolicy, UnitScope, UnitSnapshot };
+export type {
+	AutomationJobConfig,
+	AutomationJobRuntimeState,
+	AutomationRunRecord,
+	DaemonRestartPolicy,
+	ProcSpec,
+	UnitPolicy,
+	UnitScope,
+	UnitSnapshot,
+};
+
+export const SCHEDULER_KIND = "scheduler";
+export const SCHEDULER_VERSION = 1;
+export const SCHEDULER_UNIT_KEY = "scheduler";
+
+export interface SchedulerJobSnapshot {
+	readonly config: AutomationJobConfig;
+	readonly state: AutomationJobRuntimeState;
+	readonly powerAssertionActive: boolean;
+}
+
+export interface SchedulerLoadError {
+	readonly file: string;
+	readonly error: string;
+}
+
+export interface SchedulerListResult {
+	readonly automationsDir: string;
+	readonly activeAssertionCount: number;
+	readonly enabledCount: number;
+	readonly jobs: readonly SchedulerJobSnapshot[];
+	readonly errors: readonly SchedulerLoadError[];
+}
+
+export interface SchedulerTriggerResult {
+	readonly ok: boolean;
+	readonly dispatched: boolean;
+	readonly reason?: string;
+	readonly job: SchedulerJobSnapshot;
+	readonly record?: AutomationRunRecord;
+}
+
+export interface SchedulerResetCircuitResult {
+	readonly job: SchedulerJobSnapshot;
+}
+
+export interface SchedulerHistoryResult {
+	readonly records: readonly AutomationRunRecord[];
+}
 
 /** Bumped only for incompatible control-protocol changes; ops are otherwise additive. */
 export const DAEMON_PROTOCOL_VERSION = 1;
@@ -151,7 +200,13 @@ export type DaemonOp =
 	  }
 	/** Re-exec the daemon into the client's newer build, keeping its `survive: "exec"` units. */
 	| { op: "upgrade" }
-	| { op: "shutdown" };
+	| { op: "shutdown" }
+	| { op: "scheduler.list" }
+	| { op: "scheduler.reload" }
+	| { op: "scheduler.triggerNow"; jobId: string; awaitCompletion?: boolean }
+	| { op: "scheduler.resetCircuit"; jobId: string }
+	| { op: "scheduler.approvePending"; jobId: string; awaitCompletion?: boolean }
+	| { op: "scheduler.history"; jobId?: string; limit?: number };
 
 export interface DaemonLogs {
 	/**
@@ -193,6 +248,12 @@ export interface DaemonResults {
 	 */
 	upgrade: { reexec: true } | { reexec: false; reason?: DaemonUpgradeRefusal };
 	shutdown: Record<string, never>;
+	"scheduler.list": SchedulerListResult;
+	"scheduler.reload": SchedulerListResult;
+	"scheduler.triggerNow": SchedulerTriggerResult;
+	"scheduler.resetCircuit": SchedulerResetCircuitResult;
+	"scheduler.approvePending": SchedulerTriggerResult;
+	"scheduler.history": SchedulerHistoryResult;
 }
 
 /**

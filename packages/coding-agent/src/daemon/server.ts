@@ -12,6 +12,7 @@ import { processStartTime } from "./children";
 import { liveHandover } from "./launch";
 import type { ModuleClient, ModuleTunnel } from "./module";
 import { DAEMON_MODULES } from "./modules";
+import { schedulerController } from "./modules/scheduler";
 import {
 	daemonDbPath,
 	daemonDir,
@@ -38,6 +39,9 @@ import {
 	type DaemonRequest,
 	type DaemonResults,
 	type DaemonWelcome,
+	GLOBAL_SCOPE,
+	SCHEDULER_KIND,
+	SCHEDULER_UNIT_KEY,
 } from "./protocol";
 import { DaemonStartError, recordStartFailure } from "./start-failure";
 import { DaemonStore } from "./store";
@@ -176,9 +180,12 @@ class Daemon {
 	readonly #startedAt = Date.now();
 	readonly #connections = new Set<DaemonConnection>();
 	readonly #finished = Promise.withResolvers<void>();
+	readonly #schedulerConnection: UnitConnection;
 	#server: IpcServer | undefined;
 	#touch: TouchBroker | undefined;
 	#idleTimer: NodeJS.Timeout | undefined;
+	#offSchedulerLiveness: (() => void) | undefined;
+	#schedulerSync: Promise<void> = Promise.resolve();
 	/** `upgrade` or `shutdown` began: new requests are rejected. */
 	#closing = false;
 	#shutdown: Promise<void> | undefined;
@@ -195,6 +202,11 @@ class Daemon {
 		this.#lock = lock;
 		this.#store = store;
 		this.#idleExitGraceMs = idleExitGraceMs;
+		this.#schedulerConnection = {
+			client: { connectionId: "daemon-scheduler", pid: process.pid, build: daemonBuildId() },
+			closed: false,
+			send() {},
+		};
 		this.#units = new UnitTable({
 			store,
 			modules: DAEMON_MODULES,
@@ -206,7 +218,13 @@ class Daemon {
 
 	/** Start the units and listen; rejects when the daemon cannot serve. */
 	async start(): Promise<void> {
+		this.#offSchedulerLiveness = schedulerController.onLivenessChange(() => {
+			void this.#syncSchedulerUnit().catch(error =>
+				logger.warn("Failed to sync scheduler unit lease", { error: errorMessage(error) }),
+			);
+		});
 		await this.#units.start();
+		await this.#syncSchedulerUnit();
 		await this.#listen();
 		this.#scheduleIdleExit();
 	}
@@ -231,6 +249,8 @@ class Daemon {
 	shutdown(): Promise<void> {
 		this.#shutdown ??= (async () => {
 			this.#closing = true;
+			this.#offSchedulerLiveness?.();
+			this.#offSchedulerLiveness = undefined;
 			this.#touch?.stopAccepting();
 			clearTimeout(this.#idleTimer);
 			this.#idleTimer = undefined;
@@ -410,6 +430,49 @@ class Daemon {
 				this.#closing = true;
 				this.#touch?.stopAccepting();
 				return {} satisfies DaemonResults["shutdown"];
+			case "scheduler.list":
+				return (await units.call(state, { op: "call", module: SCHEDULER_KIND, method: "list" })).result;
+			case "scheduler.reload": {
+				const result = (await units.call(state, { op: "call", module: SCHEDULER_KIND, method: "reload" })).result;
+				await this.#syncSchedulerUnit();
+				return result;
+			}
+			case "scheduler.triggerNow":
+				return (
+					await units.call(state, {
+						op: "call",
+						module: SCHEDULER_KIND,
+						method: "triggerNow",
+						params: { id: request.jobId, awaitCompletion: request.awaitCompletion },
+					})
+				).result;
+			case "scheduler.resetCircuit":
+				return (
+					await units.call(state, {
+						op: "call",
+						module: SCHEDULER_KIND,
+						method: "resetCircuit",
+						params: { id: request.jobId },
+					})
+				).result;
+			case "scheduler.approvePending":
+				return (
+					await units.call(state, {
+						op: "call",
+						module: SCHEDULER_KIND,
+						method: "approvePending",
+						params: { id: request.jobId, awaitCompletion: request.awaitCompletion },
+					})
+				).result;
+			case "scheduler.history":
+				return (
+					await units.call(state, {
+						op: "call",
+						module: SCHEDULER_KIND,
+						method: "history",
+						params: { id: request.jobId, limit: request.limit },
+					})
+				).result;
 			default: {
 				const unknown: { op: string } = request;
 				throw new Error(`Unknown daemon operation ${unknown.op}`);
@@ -494,8 +557,45 @@ class Daemon {
 		this.#scheduleIdleExit();
 	}
 
+	#syncSchedulerUnit(): Promise<void> {
+		this.#schedulerSync = this.#schedulerSync.then(async () => {
+			if (this.#closing) return;
+			const keepAlive = schedulerController.hasEnabledJobs();
+			const units = this.#units.list({ op: "list", kind: SCHEDULER_KIND, scope: GLOBAL_SCOPE }).units;
+			const isLive = units.some(
+				unit =>
+					unit.key === SCHEDULER_UNIT_KEY &&
+					unit.state !== "exited" &&
+					unit.state !== "failed" &&
+					unit.state !== "stopping",
+			);
+			if (keepAlive && !isLive) {
+				await this.#units.open(this.#schedulerConnection, {
+					kind: SCHEDULER_KIND,
+					scope: GLOBAL_SCOPE,
+					key: SCHEDULER_UNIT_KEY,
+					lease: false,
+					awaitReady: true,
+				});
+			} else if (!keepAlive && isLive) {
+				await this.#units.stop({
+					op: "stop",
+					unit: { kind: SCHEDULER_KIND, scope: GLOBAL_SCOPE, key: SCHEDULER_UNIT_KEY },
+					timeoutMs: 2_000,
+				});
+			}
+			this.#scheduleIdleExit();
+		});
+		return this.#schedulerSync;
+	}
+
 	#keepsDaemonAlive(): boolean {
-		return this.#connections.size > 0 || this.#touch?.active === true || this.#units.keepsDaemonAlive();
+		return (
+			this.#connections.size > 0 ||
+			this.#touch?.active === true ||
+			this.#units.keepsDaemonAlive() ||
+			schedulerController.hasEnabledJobs()
+		);
 	}
 
 	/** Exit once no control connection, touch route, or managed unit needs the daemon. */

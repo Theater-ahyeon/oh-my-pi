@@ -49,6 +49,10 @@ import {
 	type DaemonWelcome,
 	type OpenRequest,
 	type OpenResult,
+	type SchedulerHistoryResult,
+	type SchedulerListResult,
+	type SchedulerResetCircuitResult,
+	type SchedulerTriggerResult,
 	type UnitRef,
 	type UnitScope,
 	type UnitSnapshot,
@@ -355,6 +359,9 @@ function requestTimeoutMs(operation: DaemonOp): number {
 			return operation.follow ? operation.timeoutMs + TIMEOUT_SLACK_MS : DEFAULT_REQUEST_TIMEOUT_MS;
 		case "call":
 			return CALL_TIMEOUT_MS;
+		case "scheduler.triggerNow":
+		case "scheduler.approvePending":
+			return operation.awaitCompletion ? CALL_TIMEOUT_MS : DEFAULT_REQUEST_TIMEOUT_MS;
 		case "upgrade":
 			return UPGRADE_TIMEOUT_MS;
 		default:
@@ -1392,4 +1399,49 @@ export async function smokeTestDaemon(): Promise<void> {
 	} finally {
 		client.close();
 	}
+}
+
+export function schedulerList(client: DaemonClient, signal?: AbortSignal): Promise<SchedulerListResult> {
+	return client.request({ op: "scheduler.list" }, signal);
+}
+
+export function schedulerReload(client: DaemonClient, signal?: AbortSignal): Promise<SchedulerListResult> {
+	return client.request({ op: "scheduler.reload" }, signal);
+}
+
+export function schedulerTriggerNow(
+	client: DaemonClient,
+	id: string,
+	options?: { awaitCompletion?: boolean; signal?: AbortSignal },
+): Promise<SchedulerTriggerResult> {
+	return client.request(
+		{ op: "scheduler.triggerNow", jobId: id, awaitCompletion: options?.awaitCompletion },
+		options?.signal,
+	);
+}
+
+export function schedulerResetCircuit(
+	client: DaemonClient,
+	id: string,
+	signal?: AbortSignal,
+): Promise<SchedulerResetCircuitResult> {
+	return client.request({ op: "scheduler.resetCircuit", jobId: id }, signal);
+}
+
+export function schedulerApprovePending(
+	client: DaemonClient,
+	id: string,
+	options?: { awaitCompletion?: boolean; signal?: AbortSignal },
+): Promise<SchedulerTriggerResult> {
+	return client.request(
+		{ op: "scheduler.approvePending", jobId: id, awaitCompletion: options?.awaitCompletion },
+		options?.signal,
+	);
+}
+
+export function schedulerHistory(
+	client: DaemonClient,
+	options?: { id?: string; limit?: number; signal?: AbortSignal },
+): Promise<SchedulerHistoryResult> {
+	return client.request({ op: "scheduler.history", jobId: options?.id, limit: options?.limit }, options?.signal);
 }

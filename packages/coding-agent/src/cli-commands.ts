@@ -53,6 +53,11 @@ export const commands: CommandEntry[] = [
 		help: commandHelp.authGatewayHelp,
 	},
 	{
+		name: "automations",
+		load: () => import("./commands/automations").then(m => m.default),
+		help: commandHelp.automationsHelp,
+	},
+	{
 		name: "agents",
 		load: () => import("./commands/agents").then(m => m.default),
 		help: commandHelp.agentsHelp,
